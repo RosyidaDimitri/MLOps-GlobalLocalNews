@@ -691,3 +691,181 @@ Berdasarkan hasil pengujian, seluruh replica berhasil melewati health check dan 
 
 Dengan demikian, implementasi model serving dan simulasi scaling menggunakan tiga replica telah berhasil dilakukan.
 
+## LK-11 - Monitoring Model Serving Menggunakan Prometheus, cAdvisor, dan Grafana
+
+### Tujuan
+
+LK-11 bertujuan memantau penggunaan resource (CPU dan Memory) dari tiga replica model serving LK-10 menggunakan Prometheus, cAdvisor, dan Grafana, kemudian membuktikan bahwa monitoring merespons beban melalui uji beban.
+
+### Arsitektur Monitoring
+
+| Komponen | Image | Port Host | Fungsi |
+|---|---|---:|---|
+| cAdvisor | `ghcr.io/google/cadvisor:v0.61.1` | 8081 | Mengumpulkan metrik resource container |
+| Prometheus | `prom/prometheus:v3.2.1` | 9090 | Menyimpan metrik dari cAdvisor |
+| Grafana | `grafana/grafana:11.6.0` | 3000 | Visualisasi metrik dalam dashboard |
+
+Tiga replica model yang dipantau menggunakan image `global-local-news-serving:lk11`:
+
+1. `global-local-news-lk11-1`
+2. `global-local-news-lk11-2`
+3. `global-local-news-lk11-3`
+
+Seluruh service didefinisikan pada file `docker-compose-monitoring.yaml` dan berjalan pada jaringan Docker yang sama (`mlops-globallocalnews_mlops-network`).
+
+### Menjalankan Monitoring
+
+```powershell
+docker compose -f docker-compose-monitoring.yaml up -d
+```
+
+Setelah berjalan, seluruh target pada Prometheus (`http://localhost:9090/targets`), termasuk cAdvisor, berstatus `UP`.
+
+### Dashboard Grafana
+
+Dashboard `GlobalLocalNews - LK11 Monitoring` memiliki dua panel.
+
+**LK11 Container CPU Usage** (satuan: Percent 0-100, legend `{{name}}`)
+
+```
+rate(container_cpu_usage_seconds_total{name=~"global-local-news-lk11-[123]"}[$__rate_interval]) * 100
+```
+
+`rate()` digunakan karena `container_cpu_usage_seconds_total` merupakan nilai kumulatif. Tanpa `rate()`, grafik tidak menunjukkan persentase penggunaan CPU.
+
+**LK11 Container Memory** (satuan: bytes (IEC), legend `{{name}}`)
+
+```
+container_memory_working_set_bytes{name=~"global-local-news-lk11-[123]"}
+```
+
+Filter `[123]` digunakan agar container pengujian `global-local-news-lk11-test` tidak ikut ditampilkan.
+
+### Monitoring Data Drift
+
+Selain resource container, service model serving LK-11 (`app.py`) menghitung data drift dari data inference yang masuk. Perhitungan dilakukan oleh `drift_detector.py`.
+
+**Endpoint service:**
+
+| Method | Endpoint | Fungsi |
+|---|---|---|
+| GET | `/ping` | Health check |
+| POST | `/invocations` | Inference sekaligus mencatat data masuk untuk analisis drift |
+| GET | `/metrics` | Metrik format Prometheus |
+
+**Cara kerja:**
+
+1. Setiap request ke `/invocations` disimpan pada jendela data (`DRIFT_WINDOW_SIZE = 5000` data terakhir).
+2. Drift baru dihitung setelah jendela berisi minimal 20 data. Sebelum itu status drift belum dihitung.
+3. Data pada jendela dibandingkan dengan data baseline menggunakan dua ukuran:
+   - **PSI (Population Stability Index)** untuk setiap fitur numerik dan untuk fitur `topic`.
+   - **Perubahan missing rate** untuk setiap fitur.
+4. Status PSI ditentukan dengan ambang berikut:
+
+| Nilai PSI | Status |
+|---|---|
+| kurang dari 0,10 | low |
+| 0,10 sampai kurang dari 0,25 | moderate |
+| 0,25 atau lebih | high |
+
+5. Status keseluruhan bernilai `high` jika ada fitur dengan status `high` (PSI atau missing rate), `moderate` jika ada yang `moderate`, selain itu `low`.
+
+Ambang untuk perubahan missing rate (selisih terhadap baseline):
+
+| Selisih missing rate | Status |
+|---|---|
+| kurang dari 0,10 | low |
+| 0,10 sampai kurang dari 0,20 | moderate |
+| 0,20 atau lebih | high |
+
+**Validasi input:** sebelum inference, endpoint `/invocations` memvalidasi payload dan mengembalikan HTTP 400 jika tidak valid. Pemeriksaan meliputi struktur `dataframe_split`, kolom harus sama persis dengan fitur model tanpa duplikat, data tidak boleh kosong, setiap baris harus sesuai jumlah kolom, fitur numerik harus berupa angka yang valid (bukan boolean, NaN, atau tak hingga; `null` diperbolehkan), dan `topic` harus string atau `null`. Hanya inference yang berhasil yang dimasukkan ke jendela drift.
+
+**Build image:** image `global-local-news-serving:lk11` dibangun dari `mlflow-serving-lk11/Dockerfile`. Image ini menyalin `app.py`, `drift_detector.py`, `baseline.json`, serta model dari LK-10 (`mlflow-dockerfile-lk10/model_dir`), sehingga build dijalankan dari root proyek:
+
+```powershell
+docker build -f mlflow-serving-lk11/Dockerfile -t global-local-news-serving:lk11 .
+```
+
+**Metrik Prometheus yang diekspos:**
+
+| Metrik | Tipe | Keterangan |
+|---|---|---|
+| `inference_requests_total` | Counter | Jumlah request inference |
+| `inference_errors_total` | Counter | Jumlah request inference yang gagal |
+| `inference_latency_seconds` | Histogram | Latensi request inference (detik) |
+| `inference_predictions_total` | Counter | Jumlah prediksi |
+| `data_drift_psi` | Gauge | Nilai PSI per fitur |
+| `data_drift_status` | Gauge | Status drift (0 = low, 1 = moderate, 2 = high) |
+| `feature_missing_rate` | Gauge | Missing rate saat ini per fitur |
+| `data_drift_samples` | Gauge | Jumlah observasi pada jendela drift |
+| `data_drift_evaluated` | Gauge | Status evaluasi drift (0 = belum dievaluasi, 1 = sudah dievaluasi) |
+
+Metrik `data_drift_psi`, `data_drift_status`, dan `feature_missing_rate` memiliki label `feature`. Metrik `data_drift_status` juga memiliki nilai `feature="overall"` untuk status drift keseluruhan.
+
+Metrik drift ditampilkan pada panel dashboard `Data Drift Status` dan `Missing Rate by Feature`.
+
+### Kendala dan Penyelesaian
+
+| Kendala | Penyelesaian |
+|---|---|
+| Metrik Memory replica bernilai `0` pada cAdvisor `v0.49.1`, padahal nilai Memory tersedia pada cgroup container (sekitar 213 MB per replica) | Image cAdvisor diganti ke `ghcr.io/google/cadvisor:v0.61.1`. Setelah itu metrik Memory ketiga replica terbaca (sekitar 190 MB pada Prometheus). Penyebab pasti pada versi lama tidak dianalisis lebih lanjut. |
+| Panel Grafana menampilkan "No data" dan legend berupa ID container | Query dijalankan ulang dengan filter `name` dan legend `{{name}}` |
+| Memory tampil dalam satuan TB | Satuan panel diganti dari `megabytes` menjadi `bytes (IEC)` |
+| Grafik CPU terpotong pada 1% | Nilai Max pada panel dikosongkan |
+
+### Pengujian Beban
+
+Pengujian dilakukan menggunakan skrip `loadtest_lk11.py` yang dijalankan melalui `run_loadtest.ps1`. Skrip dijalankan dari dalam jaringan Docker karena replica tidak mempublikasikan port ke host.
+
+```powershell
+.\run_loadtest.ps1
+```
+
+Konfigurasi pengujian:
+
+| Parameter | Nilai |
+|---|---|
+| Durasi | 180 detik |
+| Jumlah worker paralel | 12 |
+| Endpoint | `/invocations` (port 8080) |
+| Format input | `dataframe_split` |
+| Distribusi request | Bergantian ke replica 1, 2, dan 3 |
+
+Input menggunakan satu sampel data dengan variasi nilai acak sebesar 20 persen pada tiga fitur numerik (`global_growth`, `indonesia_growth`, `global_indonesia_ratio`) dan topik `climate_change`.
+
+### Hasil Pengujian
+
+| Replica | Request Sukses | Request Gagal |
+|---|---:|---:|
+| `global-local-news-lk11-1` | 2820 | 0 |
+| `global-local-news-lk11-2` | 2821 | 0 |
+| `global-local-news-lk11-3` | 2825 | 0 |
+| **Total** | **8466** | **0** |
+
+Throughput rata-rata adalah 47,0 request per detik. Distribusi request antar replica hampir seimbang.
+
+Perubahan metrik pada dashboard Grafana:
+
+| Metrik | Kondisi Idle | Saat Beban |
+|---|---|---|
+| CPU | sekitar 0,2% | sekitar 65% |
+| Memory | sekitar 181 MiB | sekitar 208 MiB |
+
+Nilai pada tabel diambil dari pembacaan grafik sehingga bersifat perkiraan.
+
+Ketiga replica menunjukkan kenaikan CPU dan Memory secara bersamaan, yang menunjukkan bahwa beban terbagi ke seluruh replica.
+
+**Bukti pengujian:**
+
+- Screenshot panel CPU dan Memory saat idle, saat beban, dan setelah beban selesai: `docs/lk11/[nama-file].png`
+- Screenshot status target Prometheus: `docs/lk11/[nama-file].png`
+
+### Batasan
+
+- Pengujian beban dikirim langsung ke masing-masing replica secara bergantian oleh skrip, bukan melalui load balancer atau satu endpoint bersama.
+- Pengujian hanya menggunakan satu topik dan data sintetis hasil variasi satu sampel, sehingga belum mewakili pola trafik nyata.
+- Penggunaan Memory pada model ini relatif kecil, sehingga kenaikannya terlihat lebih kecil dibandingkan CPU.
+
+### Kesimpulan LK-11
+
+Monitoring model serving menggunakan cAdvisor, Prometheus, dan Grafana berhasil diimplementasikan. Metrik CPU dan Memory dari tiga replica terbaca dan ditampilkan pada dashboard Grafana. Uji beban sebanyak 8466 request tanpa kegagalan menunjukkan bahwa dashboard merespons perubahan beban: CPU naik dari sekitar 0,2% menjadi sekitar 65%, dan Memory naik dari sekitar 181 MiB menjadi sekitar 208 MiB pada ketiga replica.

@@ -1,0 +1,11 @@
+﻿apiVersion: 1
+
+providers:
+  - name: GlobalLocalNews
+    orgId: 1
+    folder: GlobalLocalNews
+    type: file
+    disableDeletion: true
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards
