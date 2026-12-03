@@ -1,0 +1,86 @@
+services:
+  lk11-replica-1:
+    image: global-local-news-serving:lk11
+    container_name: global-local-news-lk11-1
+    expose:
+      - "8080"
+    networks:
+      - mlops-network
+    restart: unless-stopped
+
+  lk11-replica-2:
+    image: global-local-news-serving:lk11
+    container_name: global-local-news-lk11-2
+    expose:
+      - "8080"
+    networks:
+      - mlops-network
+    restart: unless-stopped
+
+  lk11-replica-3:
+    image: global-local-news-serving:lk11
+    container_name: global-local-news-lk11-3
+    expose:
+      - "8080"
+    networks:
+      - mlops-network
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: global-local-news-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    networks:
+      - mlops-network
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: global-local-news-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "change-me-lk11"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - mlops-network
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.61.1
+    container_name: global-local-news-cadvisor
+    ports:
+      - "8081:8080"
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    networks:
+      - mlops-network
+    restart: unless-stopped
+
+networks:
+  mlops-network:
+    external: true
+    name: mlops-globallocalnews_mlops-network
+
+volumes:
+  prometheus-data:
+  grafana-data:
